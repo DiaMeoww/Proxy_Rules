@@ -12,6 +12,10 @@ on:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
 
+concurrency:
+  group: sync-and-merge-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   sync-and-merge:
     runs-on: ubuntu-latest
@@ -218,27 +222,29 @@ jobs:
       # ==================== 阶段二：合并 ACL4SSR 配置 ====================
       - name: Download Remote Rule
         run: |
-          curl -fsSL "https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/master/Clash/config/ACL4SSR_Online_Full.ini" -o acl4ssr.ini
+          curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors --connect-timeout 15 --max-time 30 "https://raw.githubusercontent.com/ACL4SSR/ACL4SSR/master/Clash/config/ACL4SSR_Online_Full.ini" -o acl4ssr.ini
 
       - name: Merge ACL4SSR Config
         run: |
-          # 1. 直接把主人的 my_rules.ini 作为基础文件（保留所有 [rule] [custom] 标签）
-          mkdir -p Clash
-          if [ -f "my_rules.ini" ]; then
-            cat my_rules.ini > Clash/merged_config.ini
-            echo -e "" >> Clash/merged_config.ini
-          else
-            touch Clash/merged_config.ini
-          fi
-          
-          # 2. 拼接原始 ACL4SSR 规则区，并插入自定义分组
-          echo "; --- 原始 ACL4SSR 规则区 ---" >> Clash/merged_config.ini
-          if [ -f "acl4ssr.ini" ]; then
-            python3 - <<'PY'
+          python3 - <<'PY'
           from pathlib import Path
 
+          my_rules = Path("my_rules.ini")
           source = Path("acl4ssr.ini")
           target = Path("Clash/merged_config.ini")
+          target.parent.mkdir(parents=True, exist_ok=True)
+
+          # 1. 读入主人的 my_rules.ini，统一 LF 换行并在末尾补空行
+          header_chunks = []
+          if my_rules.exists():
+              my_text = my_rules.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+              if my_text:
+                  header_chunks.append(my_text + "\n\n")
+          header_chunks.append("; --- 原始 ACL4SSR 规则区 ---\n")
+
+          # 2. 拼接原始 ACL4SSR 规则区，插入自定义分组，并将测速链接升级为 HTTPS
+          http_test_url = "`http://www.gstatic.com/generate_204`"
+          https_test_url = "`https://www.gstatic.com/generate_204`"
           insertions = [
               {
                   "label": "Google Ruleset",
@@ -273,9 +279,23 @@ jobs:
           ]
           matched_counts = {item["label"]: 0 for item in insertions}
           inserted = {item["label"]: False for item in insertions}
+          replaced_test_url_count = 0
+          https_test_url_count = 0
 
-          with source.open("r", encoding="utf-8") as src, target.open("a", encoding="utf-8", newline="\n") as out:
-              for line in src:
+          if not source.exists():
+              raise SystemExit("acl4ssr.ini was not found after download")
+
+          src_lines = source.read_text(encoding="utf-8").replace("\r\n", "\n").replace("\r", "\n").splitlines(keepends=True)
+          with target.open("w", encoding="utf-8", newline="\n") as out:
+              for chunk in header_chunks:
+                  out.write(chunk)
+              for line in src_lines:
+                  if line.startswith("custom_proxy_group="):
+                      if http_test_url in line:
+                          line = line.replace(http_test_url, https_test_url)
+                          replaced_test_url_count += 1
+                      if https_test_url in line:
+                          https_test_url_count += 1
                   out.write(line)
                   for item in insertions:
                       label = item["label"]
@@ -294,8 +314,10 @@ jobs:
           missing = [label for label, was_inserted in inserted.items() if not was_inserted]
           if missing:
               raise SystemExit("Custom proxy group anchor was not found: " + ", ".join(missing))
+          if https_test_url_count == 0:
+              raise SystemExit("No HTTPS latency test URL found in custom_proxy_group lines")
+          print(f"Merged ACL4SSR config: upgraded {replaced_test_url_count} test URLs, total HTTPS groups = {https_test_url_count}")
           PY
-          fi
 
           # 清理下载的临时文件
           rm -f acl4ssr.ini
